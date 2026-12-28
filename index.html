@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Bloom</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#000;overscroll-behavior:none}
+#glow,canvas{position:fixed;inset:0;width:100%;height:100%}
+#glow{transition:background-color .8s;-webkit-mask:radial-gradient(ellipse 55% 34% at 50% 45%,#000,transparent);mask:radial-gradient(ellipse 55% 34% at 50% 45%,#000,transparent);opacity:.2}
+canvas{touch-action:none}
+</style>
+</head>
+<body>
+<div id="glow"></div>
+<script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+<script>
+"use strict";
+/* ================= CUSTOMIZE ================= */
+const WORDS = ["LOVE","YOU","JAANMONI", "J A A N","HEART",
+               "RIMI-JIMI","ONLY YOU","I LOVE YOU","BE MINE"]; // max 16
+const COLOR = {                       // [hue, saturation, lightness] from 0 to 1
+  rose:[.975,.92,.40], sun:[.125,1,.52], seed:[.07,.7,.24],
+  blossom:[.94,.8,.80], gold:[.12,.95,.62], leaf:[.33,.62,.30], branch:[.06,.4,.30]
+};
+const HALO = ["#d0103a","#d99a00","#ff85b5"];
+const CAMERA = { magnify:5.5, pinch:.25, wheel:.00035, formMs:2500, word:.05 };
+
+/* ================= SCENE ================= */
+const PI = Math.PI, D = PI/180;
+const clamp = (v,a=0,b=1) => Math.max(a, Math.min(b, v));
+const smooth = v => { v = clamp(v); return v*v*(3-2*v); };
+let seed = 11; const rnd = () => (seed = seed*16807 % 2147483647) / 2147483647;
+
+const renderer = new THREE.WebGLRenderer({ antialias:true, alpha:true, powerPreference:"high-performance" });
+document.body.appendChild(renderer.domElement);
+const camera = new THREE.PerspectiveCamera(35, 1, .05, 80);
+
+/* ----- word atlas: one texture for every keyword ----- */
+const atlas = document.createElement("canvas"); atlas.width = atlas.height = 1024;
+const g = atlas.getContext("2d");
+g.font = "bold 44px Georgia, serif"; g.textBaseline = "middle"; g.fillStyle = "#fff";
+const slot = WORDS.slice(0,16).map((w,i) => { g.fillText(w, 4, i*64+33); return Math.min(1024, g.measureText(w).width+8); });
+const texture = new THREE.CanvasTexture(atlas);
+texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
+
+/* ----- shaders: petals hinge open on the GPU, words ride along ----- */
+const vertex = `
+attribute vec3 aP,aN,aC,aO; attribute vec4 aH; attribute vec2 aK; attribute float aG; varying float vG;
+#ifdef WORD
+attribute vec3 aT,aB; attribute vec3 aS; varying vec2 vUv;
+#endif
+uniform float uBloom; varying vec3 vC,vN,vV;
+vec3 turn(vec3 v){
+  float th=aH.y*(1.-.72*(1.-uBloom)*aK.x), c=cos(th), s=sin(th);
+  v=vec3(v.x, v.y*c+v.z*s, v.y*s-v.z*c);
+  c=cos(aH.x); s=sin(aH.x); v=vec3(v.x*c+v.z*s, v.y, -v.x*s+v.z*c);
+  c=cos(aK.y); s=sin(aK.y); return vec3(v.x, v.y*c-v.z*s, v.y*s+v.z*c);
+}
+void main(){
+  float a=aH.x; vec3 base=vec3(sin(a)*aH.z, aH.w, cos(a)*aH.z);
+  float c=cos(aK.y), s=sin(aK.y);
+  base=vec3(base.x, base.y*c-base.z*s, base.y*s+base.z*c);
+  vec3 n=normalize(turn(aN)), p=turn(aP)+base+aO;
+  #ifdef WORD
+  p+=turn(aT)*position.x*aS.z + turn(aB)*position.y*aS.y + n*.007;
+  vUv=vec2((position.x+.5)*aS.z/aS.y*64./1024., 1.-(aS.x+.5-position.y)*64./1024.);
+  #endif
+  vec4 mv=modelViewMatrix*vec4(p,1.);
+  vG=aG; vC=aC; vN=normalize(mat3(viewMatrix)*n); vV=-mv.xyz;
+  gl_Position=projectionMatrix*mv;
+}`;
+const fragment = `
+uniform float uLo,uHi,uGrow; varying float vG;
+#ifdef WORD
+uniform sampler2D uMap; varying vec2 vUv;
+#endif
+varying vec3 vC,vN,vV;
+void main(){
+  float h=fract(52.98*fract(dot(gl_FragCoord.xy,vec2(.0671,.00584))));
+  if(h<uLo||h>=uHi) discard;            // complementary dissolve between flowers
+  float age=uGrow*1.07-vG; if(age<0.) discard;   // not written yet
+  vec3 n=normalize(vN), v=normalize(vV); if(dot(n,v)<0.) n=-n;
+  float key=max(dot(n,normalize(vec3(-.5,.65,.6))),0.);
+  float rim=pow(1.-dot(n,v),3.);
+  float depth=clamp(1.15-length(vV)*.012,.7,1.);
+  vec3 col=vC*(.5+.75*key)*depth + vC*rim*.6;
+  #ifdef WORD
+  float al=min(1.,texture2D(uMap,vUv).a*1.35); al*=clamp(age/.05,0.,1.); if(al<.04) discard;
+  if(uGrow<1.) col+=col*.7*max(0.,1.-age/.12);   // fresh ink glows
+  gl_FragColor=vec4(col*1.15+pow(key,8.)*.12,al);
+  #else
+  gl_FragColor=vec4(col*.25,1.);        // dark under-shadow so layers hide each other
+  #endif
+}`;
+
+/* ----- builder: any surface f(u,v) becomes a shadow mesh plus rows of words ----- */
+const V = (a) => new THREE.Vector3(a[0],a[1],a[2]);
+const AX = new THREE.Vector3(1,0,0), AY = new THREE.Vector3(0,1,0);
+const VIEW = new THREE.Vector3(0,.15,1);
+const newBag = () => ({ mesh:{aP:[],aN:[],aC:[],aO:[],aH:[],aK:[],aG:[]}, word:{aP:[],aN:[],aC:[],aO:[],aH:[],aK:[],aT:[],aB:[],aS:[],aG:[]} });
+
+function surface(bag, f, color, o = {}) {
+  const { yaw=0, th=PI/2, r=0, y=0, move=0, tilt=0, at=[0,0,0], size=CAMERA.word, last=false } = o;
+  const hinge = v => { const c=Math.cos(th), s=Math.sin(th); return new THREE.Vector3(v.x, v.y*c+v.z*s, v.y*s-v.z*c); };
+  const world = v => hinge(v).applyAxisAngle(AY,yaw).applyAxisAngle(AX,tilt);
+  const local = v => hinge(v.clone().applyAxisAngle(AX,-tilt).applyAxisAngle(AY,-yaw));
+  const P = (u,v) => V(f(u,v));
+  const N = (u,v) => P(u+.02,v).sub(P(u-.02,v)).cross(P(u,v+.01).sub(P(u,v-.01))).normalize();
+  const put = (set,p,n,c,v) => {
+    // height in the open flower decides when this piece is written; centres come last
+    set.aG.push(last ? 1000+v : world(p).y + y*Math.cos(tilt) - Math.cos(yaw)*r*Math.sin(tilt) + at[1]);
+    set.aP.push(p.x,p.y,p.z); set.aN.push(n.x,n.y,n.z); set.aC.push(c.r,c.g,c.b);
+    set.aO.push(...at); set.aH.push(yaw,th,r,y); set.aK.push(move,tilt);
+  };
+  const vertexAt = (u,v) => put(bag.mesh, P(u,v), N(u,clamp(v,.02,.98)), color(u,v), v);
+  const NU=10, NV=12;
+  for (let i=0;i<NU;i++) for (let j=0;j<NV;j++) {
+    const u0=i/NU*2-1, u1=(i+1)/NU*2-1, v0=j/NV, v1=(j+1)/NV;
+    for (const [u,v] of [[u0,v0],[u1,v0],[u1,v1],[u0,v0],[u1,v1],[u0,v1]]) vertexAt(u,v);
+  }
+  let len=0; for (let j=0;j<12;j++) len += P(0,j/12).distanceTo(P(0,(j+1)/12));
+  const rows = Math.max(1, Math.round(len/(size*.74)));
+  for (let row=0; row<rows; row++) {
+    const v=(row+.5)/rows, arc=[0];
+    let prev=P(-1,v);
+    for (let i=1;i<=24;i++) { const q=P(i/12-1,v); arc.push(arc[i-1]+q.distanceTo(prev)); prev=q; }
+    let d=0, j=1;
+    while (d < arc[24]) {
+      const id=Math.floor(rnd()*slot.length), h=size*(.88+rnd()*.24);
+      let w=h*slot[id]/64, k=1;
+      if (w > arc[24]-d) { k=(arc[24]-d)/w; if (k<.4) break; w*=k; }
+      const m=d+w/2; while (j<24 && arc[j]<m) j++;
+      const u=(j-1+(m-arc[j-1])/(arc[j]-arc[j-1]||1))/12-1;
+      const p=P(u,v), nw=world(N(u,v)), tw=world(P(u+.02,v).sub(P(u-.02,v)).normalize());
+      if (nw.dot(VIEW)<0) nw.negate();     // face the viewer,
+      if (tw.x<0) tw.negate();             // read left to right, never mirrored
+      const bw=nw.clone().cross(tw).normalize(), c=color(u,v);
+      put(bag.word, p, local(nw), c, v);
+      const t=local(tw), b=local(bw);
+      bag.word.aT.push(t.x,t.y,t.z); bag.word.aB.push(b.x,b.y,b.z); bag.word.aS.push(id,h*k,w);
+      d+=w+size*.12;
+    }
+  }
+}
+
+const hsl = (c, dl=0) => new THREE.Color().setHSL(c[0], c[1], clamp(c[2]+dl,0,.93), THREE.SRGBColorSpace);
+
+/* petal or leaf shape, curved, cupped and curled */
+function petalShape({ L, W, cup=.4, curl=0, bow=.08, twist=0, point=false, notch=0 }) {
+  return (u,v) => {
+    v = clamp(v);
+    const half = W/2 * Math.pow(Math.max(0, Math.sin(PI*Math.pow(v, point?.8:1.4)*.93+.05)), point?1:.55);
+    const x = u*half;
+    const dip = notch*Math.max(0,1-Math.abs(u)*3)*Math.pow(v,5);
+    const z = cup*u*u*half + bow*L*Math.sin(PI*v) - curl*L*Math.pow(v,3)*(.7+.5*u*u) + twist*u*v*half;
+    return [x, L*(v - dip - .13*u*u*v*v*(point?0:1)), z];
+  };
+}
+const shade = (c, base=.16) => (u,v) => hsl(c, -base + v*base*1.25 + Math.pow(Math.abs(u),6)*.08 + (v>.9?.1:0));
+
+function tube(bag, path, rad, col) {
+  surface(bag, (u,v) => { const [x,y,z]=path(clamp(v)), a=u*PI; return [x+Math.cos(a)*rad, z+Math.sin(a)*rad, y]; },
+    (u,v) => hsl(col, .05*Math.sin(u*9+v*20)), { size:.04 });
+}
+function dome(bag, R, high, color, o) {
+  surface(bag, (u,v) => { v=clamp(v,.03,1); const a=-u*PI; return [Math.cos(a)*R*v, Math.sin(a)*R*v, high*(1-v*v)]; },
+    color, { size:.04, ...o });
+}
+function leaf(bag, yaw, y, L, at=[0,0,0]) {
+  surface(bag, petalShape({L, W:L*.56, cup:.35, curl:.22, point:true}),
+    (u,v) => hsl(COLOR.leaf, Math.abs(u)<.08 ? .16 : -.05+v*.08), { yaw, th:78*D, y, at });
+}
+const stemPath = v => [.2*Math.sin(v*2.4), -.08-v*2.5, -.3*Math.sin(v*1.7)];
+function greenery(bag) {
+  tube(bag, stemPath, .05, COLOR.leaf);
+  leaf(bag, 75*D, -1.55, .9); leaf(bag, -80*D, -1.2, .8);
+}
+
+/* ================= THE THREE FLOWERS ================= */
+function rose(bag) {
+  greenery(bag);
+  const n=25;
+  for (let i=0;i<n;i++) {
+    const k=i/(n-1);
+    surface(bag, petalShape({ L:.55+.62*k, W:.55+.72*k, cup:.95-.5*k, curl:.34*k*k, bow:.2-.1*k }),
+      shade([COLOR.rose[0], COLOR.rose[1], COLOR.rose[2]-.14+.18*k]),
+      { yaw:i*137.5*D, th:(4+82*Math.pow(k,1.35))*D, r:.02+.13*k, y:-.04*k+.05, move:1, tilt:.62 });
+  }
+  dome(bag, .13, .28, () => hsl(COLOR.rose,-.16), { tilt:.62, last:true });
+}
+function sunflower(bag) {
+  greenery(bag);
+  for (let ring=0; ring<2; ring++) for (let i=0;i<19;i++)
+    surface(bag, petalShape({ L:1-ring*.16+rnd()*.1, W:.3, cup:.4, curl:.12+rnd()*.12, twist:rnd()-.5, point:true }),
+      shade([COLOR.sun[0]-ring*.012, COLOR.sun[1], COLOR.sun[2]+ring*.07]),
+      { yaw:(i+ring*.5)/19*2*PI, th:(88-ring*9)*D, r:.46, y:ring*.05, move:1, tilt:1.05 });
+  dome(bag, .56, .2, (u,v) => hsl(COLOR.seed, v*.14+.07*Math.sin(u*40+v*30)-.04), { y:.04, tilt:1.05, last:true });
+}
+function blossom(bag) {
+  tube(bag, v => [-.9*v+.15*Math.sin(v*6), -.1-v*2.3, -.35], .065, COLOR.branch);
+  leaf(bag, -70*D, -1.4, .7, [-.55,0,-.3]); leaf(bag, 80*D, -1.7, .65, [-.6,0,-.3]);
+  for (const [x,y,z,s,t] of [[0,0,.12,1,1],[.78,.55,-.3,.66,.75],[-.82,.38,-.2,.68,1.2],[.42,-.85,-.15,.58,.9]]) {
+    const at=[x,y,z];
+    for (let i=0;i<5;i++)
+      surface(bag, petalShape({ L:.82*s, W:.8*s, cup:.4, curl:.06, notch:.16 }),
+        (u,v) => hsl(COLOR.blossom, -.2+v*.3+(Math.abs(u)>.75?.05:0)),
+        { yaw:(i*72+x*40)*D, th:73*D, r:.04, y:i*.006, move:1, tilt:t, at, size:CAMERA.word*s });
+    for (let i=0;i<11;i++)
+      surface(bag, (u,v) => [u*.022*s, v*.32*s*(.8+(i%3)*.15), .03*Math.sin(v*PI)],
+        () => hsl(COLOR.gold), { yaw:i/11*2*PI, th:40*D, y:.04, move:1, tilt:t, at, size:.03, last:true });
+    dome(bag, .09*s, .07, () => hsl(COLOR.gold,-.1), { y:.03, tilt:t, at, last:true });
+  }
+}
+
+/* ================= BUILD: two draw calls per flower ================= */
+const SIZES = { aP:3,aN:3,aC:3,aO:3,aH:4,aK:2,aT:3,aB:3,aS:3,aG:1 };
+const flowers = [rose, sunflower, blossom].map(make => {
+  const bag=newBag(); make(bag);
+  const hs=[...bag.mesh.aG, ...bag.word.aG].filter(h=>h<999);
+  const lo=hs.reduce((a,b)=>Math.min(a,b)), span=hs.reduce((a,b)=>Math.max(a,b))-lo;
+  for (const set of [bag.mesh, bag.word])
+    set.aG = set.aG.map(h => h>999 ? .9+.08*(h-1000) : .9*(h-lo)/span);
+  const uniforms = { uBloom:{value:0}, uLo:{value:0}, uHi:{value:1}, uGrow:{value:0}, uMap:{value:texture} };
+  const scene = new THREE.Group();
+  const mg = new THREE.BufferGeometry();
+  for (const k in bag.mesh) mg.setAttribute(k, new THREE.Float32BufferAttribute(bag.mesh[k], SIZES[k]));
+  mg.setAttribute("position", mg.getAttribute("aP"));
+  const quad = new THREE.PlaneGeometry(1,1), wg = new THREE.InstancedBufferGeometry();
+  wg.index=quad.index; wg.setAttribute("position", quad.getAttribute("position"));
+  for (const k in bag.word) wg.setAttribute(k, new THREE.InstancedBufferAttribute(new Float32Array(bag.word[k]), SIZES[k]));
+  wg.instanceCount = bag.word.aS.length/3;
+  const base = { uniforms, vertexShader:vertex, fragmentShader:fragment, side:THREE.DoubleSide };
+  const solid = new THREE.Mesh(mg, new THREE.ShaderMaterial({ ...base, polygonOffset:true, polygonOffsetFactor:1, polygonOffsetUnits:1 }));
+  const words = new THREE.Mesh(wg, new THREE.ShaderMaterial({ ...base, defines:{WORD:1}, transparent:true, depthWrite:false }));
+  solid.frustumCulled = words.frustumCulled = false;
+  scene.add(solid, words);
+  return { scene, uniforms };
+});
+const stage = new THREE.Scene(); flowers.forEach(f => stage.add(f.scene));
+
+/* ================= CAMERA, BLOOM, ZOOM ================= */
+// one independent formation state per flower
+const form = [{start:null, armed:false}, {start:-1e9, armed:true}, {start:-1e9, armed:true}];
+const forming = now => form.some(f => f.start===null || now-f.start < CAMERA.formMs);
+let p=0, target=0, last=0, raf=0, far=12, quality=Math.min(devicePixelRatio||1,2), slow=0;
+const request = () => { if (!raf) raf=requestAnimationFrame(frame); };
+function frame(now) {
+  raf=0; if (form[0].start===null) form[0].start=now+120;
+  if (last && now-last<200) { slow = now-last>28 ? slow+1 : Math.max(0,slow-1);
+    if (slow>30 && quality>1.25) { quality=1.25; slow=0; resize(); } }
+  last=now;
+  const before=p;
+  p += (target-p)*.14; if (Math.abs(target-p)<.0002) p=target;
+  for (let i=1;i<3;i++) {
+    const edge=i/3, f=form[i];
+    if (p>before && f.armed && p>=edge-.05) {      // forward entry into a new flower
+      f.start=now; f.armed=false; target=edge+.05; // hold here to watch it form
+      p=Math.min(p,target);
+    } else if (p<edge-.09 && now-f.start>=CAMERA.formMs) f.armed=true;
+  }
+  const mixes = [smooth((p*3-.85)/.3), smooth((p*3-1.85)/.3)];
+  flowers.forEach((f,i) => {
+    const lo = i<2 ? mixes[i] : 0, hi = i ? mixes[i-1] : 1;
+    f.scene.visible = hi>lo;
+    f.uniforms.uLo.value=lo; f.uniforms.uHi.value=hi;
+    const t = form[i].start===null ? 0 : clamp((now-form[i].start)/CAMERA.formMs);
+    const grow = .65*t + .35*smooth(t);            // steady, with soft ends
+    f.uniforms.uGrow.value = grow;
+    f.uniforms.uBloom.value = smooth(grow);
+  });
+  const i = p<1/3 ? 0 : p<2/3 ? 1 : 2;
+  document.getElementById("glow").style.backgroundColor = HALO[i];
+  // each visible flower gets its own camera, so the next one arrives from a distance
+  renderer.clear();
+  flowers.forEach((f,n) => {
+    if (!f.scene.visible) return;
+    const u=p*3-n, zoom=Math.pow(CAMERA.magnify,u), dist=far/zoom;
+    const az=Math.sin(u*2.2)*.2, el=.12+.08*clamp(u), ty=-.55*clamp(1.5-zoom*.5);
+    camera.position.set(Math.sin(az)*Math.cos(el)*dist, ty+Math.sin(el)*dist, Math.cos(az)*Math.cos(el)*dist);
+    camera.lookAt(0,ty,0);
+    flowers.forEach(o => o.scene.userData.on = o.scene.visible);
+    flowers.forEach(o => o.scene.visible = o===f);
+    renderer.render(stage, camera);
+    flowers.forEach(o => o.scene.visible = o.scene.userData.on);
+  });
+  if (p!==target || forming(now)) request(); else last=0;
+}
+renderer.autoClear=false;
+function resize() {
+  const w=innerWidth||360, h=innerHeight||700;
+  renderer.setPixelRatio(quality); renderer.setSize(w,h);
+  camera.aspect=w/h; camera.updateProjectionMatrix();
+  far=Math.max(3.1/(.63*camera.aspect), 3.9/(.63*.6));
+  request();
+}
+const zoomBy = d => {
+  if (d>0 && forming(performance.now())) return;   // no forward zoom while writing
+  if (d<0) target=Math.min(target,p);              // zooming out responds at once
+  target=clamp(target+d); request();
+};
+const fingers=new Map(); let span=0;
+const spread = () => { const [a,b]=[...fingers.values()]; return Math.hypot(a.x-b.x,a.y-b.y); };
+const el = renderer.domElement;
+el.addEventListener("pointerdown", e => { if (e.pointerType==="mouse") return;
+  fingers.set(e.pointerId,{x:e.clientX,y:e.clientY}); if (fingers.size===2) span=spread(); });
+el.addEventListener("pointermove", e => { if (!fingers.has(e.pointerId)) return;
+  fingers.set(e.pointerId,{x:e.clientX,y:e.clientY});
+  if (fingers.size===2) { const d=spread(); if (span>10&&d>10) zoomBy(Math.log(d/span)*CAMERA.pinch); span=d; } });
+for (const n of ["pointerup","pointercancel"]) addEventListener(n, e => { fingers.delete(e.pointerId); span=0; });
+addEventListener("wheel", e => { e.preventDefault(); zoomBy(-clamp(e.deltaY*(e.deltaMode===1?32:1),-200,200)*CAMERA.wheel); }, {passive:false});
+for (const n of ["touchmove","gesturestart","gesturechange"]) addEventListener(n, e => e.preventDefault(), {passive:false});
+addEventListener("resize", resize);
+el.addEventListener("webglcontextrestored", request);
+resize();
+</script>
+</body>
+</html>
